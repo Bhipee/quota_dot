@@ -40,8 +40,26 @@ python -m quotadot run             # 常驻，每个页面按自己的间隔推�
 | 数据源 | 取数方式 | 配置 |
 | --- | --- | --- |
 | `codex` | `GET chatgpt.com/backend-api/wham/usage`，token 取自 `~/.codex/auth.json`，快过期或 401 时用 `refresh_token` 自动续期并写回 | `CODEX_AUTH_PATH` |
-| `relays` | 每个中转站一个 `type`：<br>`nexus`：`GET {base}/v1/usage`，读 `quota.limit/used/remaining`，需带浏览器 UA<br>`litellm`（公司 API）：`GET {base}/team/info?team_id=`，取 `team_memberships` 里你的 `spend` 和 `max_budget`；没有 `spend` 时改为累加 `keys` 里属于你的 key | `NEXUS_*`、`COMPANY_*`，或 `RELAYS` JSON（覆盖前两组，`.env` 里用单引号包住） |
+| `relays` | 每个中转站一个 `type`：<br>`nexus`：`GET {base}/v1/usage`，读 `quota.limit/used/remaining`，需带浏览器 UA<br>`litellm`（公司 API）：`GET {base}/team/info?team_id=`，取 `team_memberships` 里你的 `spend` 和 `max_budget`；没有 `spend` 时改为累加 `keys` 里属于你的 key。认证填固定 `key`，或填账号密码自动登录取 key（见下） | `NEXUS_*`、`COMPANY_*`，或 `RELAYS` JSON（覆盖前两组，`.env` 里用单引号包住） |
 | `ccswitch` | 只读 `~/.cc-switch/cc-switch.db`：近一个月取明细表 `proxy_request_logs`，更早的取 `usage_daily_rollups`。Codex 等的输入 token 本身含缓存，按 cc-switch 的规则扣掉，避免重复 | `CCSWITCH_DB` |
+
+### LiteLLM 的 key 每天变化时
+
+有些 LiteLLM 每天会换查询 key。这时不填 `COMPANY_KEY`，改填账号密码，查询前会自动登录拿当天的 key：
+
+```bash
+COMPANY_LOGIN_USER=your-username
+COMPANY_LOGIN_PASSWORD=your-password
+#COMPANY_LOGIN_BASE=https://your-litellm-host   # 默认用 COMPANY_BASE 去掉末尾的 /v1
+```
+
+`RELAYS` JSON 里对应 `login_user`、`login_password`、`login_base`。工作方式：
+
+- `POST {login_base}/login`（表单 `username`、`password`），从响应的 `token` cookie（JWT）里取 `key`。
+- key 只存在进程内存里。JWT 里的 `exp` 快到期（提前 60 秒）时重新登录；没有 `exp`，或者接口返回 401，也会重新登录并重试一次。
+- 同时填了 `COMPANY_KEY` 和登录账号时，以登录为准。
+- 登录失败时这一行显示错误，下一个周期再试，不会影响其他数据源。
+- 密码以明文存在 `.env` 里，建议 `chmod 600 .env`。
 
 ## 加一个新功能
 

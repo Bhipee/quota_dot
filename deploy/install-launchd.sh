@@ -39,8 +39,17 @@ mkdir -p "$(dirname "$TARGET")"
 sed -e "s|__REPO_DIR__|$REPO_DIR|g" -e "s|__PYTHON__|$PYTHON|g" "$TEMPLATE" > "$TARGET"
 plutil -lint "$TARGET" >/dev/null
 
-launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true     # reload if already installed
-launchctl bootstrap "$DOMAIN" "$TARGET"
+# Reload if already installed. bootout returns before the old job is gone; bootstrapping too
+# early fails with "Bootstrap failed: 5: Input/output error", so wait for it to disappear.
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+i=0
+while launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && [ $i -lt 20 ]; do
+    sleep 0.5; i=$((i + 1))
+done
+if ! launchctl bootstrap "$DOMAIN" "$TARGET" 2>/dev/null; then
+    sleep 2
+    launchctl bootstrap "$DOMAIN" "$TARGET"
+fi
 
 echo "installed $TARGET"
 echo "  repo:   $REPO_DIR"

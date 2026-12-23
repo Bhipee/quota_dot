@@ -3,8 +3,11 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
@@ -31,14 +34,37 @@ class RelayReading:
 
 
 RelayFetch = Callable[[str, dict], RelayReading]
-RELAY_TYPES: dict[str, tuple[tuple[str, ...], RelayFetch]] = {}
+# Required config fields per relay type. An entry is either a field name, or a tuple of
+# alternatives: a plain name (this field) or a tuple of names (all of these). At least one
+# alternative must be satisfied; e.g. ("key", ("login_user", "login_password")).
+RELAY_TYPES: dict[str, tuple[tuple, RelayFetch]] = {}
 
 
-def relay_type(kind: str, *fields: str) -> Callable[[RelayFetch], RelayFetch]:
+def relay_type(kind: str, *fields) -> Callable[[RelayFetch], RelayFetch]:
     def register(fn: RelayFetch) -> RelayFetch:
         RELAY_TYPES[kind] = (fields, fn)
         return fn
     return register
+
+
+def _alternatives(item) -> list[tuple[str, ...]]:
+    if isinstance(item, str):
+        return [(item,)]
+    return [(alt,) if isinstance(alt, str) else tuple(alt) for alt in item]
+
+
+def missing_required(fields, values: dict) -> list[list[tuple[str, ...]]]:
+    """Unmet requirements: each is a list of alternatives, each alternative a tuple of fields."""
+    missing = []
+    for item in fields:
+        alts = _alternatives(item)
+        if not any(all(values.get(f) for f in alt) for alt in alts):
+            missing.append(alts)
+    return missing
+
+
+def describe_missing(missing, name=str) -> str:
+    return ", ".join(" or ".join("+".join(name(f) for f in alt) for alt in alts) for alts in missing)
 
 
 def _root(base: str) -> str:
@@ -111,24 +137,108 @@ def parse_litellm_team(name: str, body: dict, user_id: str) -> RelayReading:
     )
 
 
-@relay_type("litellm", "base", "key", "team_id", "user_id")
-def fetch_litellm(name: str, cfg: dict) -> RelayReading:
-    root = _root(cfg["base"])
-    if root.endswith("/v1"):          # /team/info lives at the root, not under /v1
-        root = root[:-3]
+def _litellm_root(base: str) -> str:
+    root = _root(base)
+    return root[:-3] if root.endswith("/v1") else root   # /team/info and /login live at the root
+
+
+def _jwt_payload(token: str) -> dict:
+    try:
+        part = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError, TypeError):
+        payload = None
+    if not isinstance(payload, dict):
+        raise ValueError("login response 'token' cookie is not a JWT")
+    return payload
+
+
+def litellm_login(login_base: str, user: str, password: str) -> tuple[str, float | None]:
+    """Log in to LiteLLM's web UI and return (query key, JWT expiry or None)."""
+    # Form-encoded like `curl -d`: requests URL-encodes special characters in the password.
+    try:
+        r = requests.post(f"{login_base}/login", data={"username": user, "password": password},
+                          allow_redirects=False, timeout=20)
+    except requests.RequestException as e:
+        raise RuntimeError(f"LiteLLM login failed: {type(e).__name__}") from e
+    token = r.cookies.get("token")
+    if not token:
+        raise RuntimeError(f"LiteLLM login failed: HTTP {r.status_code}, no 'token' cookie")
+    payload = _jwt_payload(token)
+    key = payload.get("key")
+    if not isinstance(key, str) or not key:
+        raise RuntimeError("LiteLLM login failed: 'token' cookie has no 'key'")
+    exp = payload.get("exp")
+    return key, float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
+
+
+# Login keys are cached in memory per (login URL, username); a new key is fetched when the
+# JWT expires (or is about to) or when the API rejects it with 401.
+_KEY_CACHE: dict[tuple[str, str], tuple[str, float | None]] = {}
+_KEY_LOCK = threading.Lock()
+KEY_REFRESH_SKEW = 60.0     # seconds before the JWT expiry to log in again
+
+
+def _login_base(cfg: dict) -> str:
+    return _litellm_root(cfg.get("login_base") or cfg["base"])
+
+
+def _key_expires_soon(expires_at: float | None) -> bool:
+    return expires_at is not None and time.time() >= expires_at - KEY_REFRESH_SKEW
+
+
+def _litellm_key(cfg: dict, fresh: bool = False) -> str:
+    cache_id = (_login_base(cfg), cfg["login_user"])
+    with _KEY_LOCK:
+        cached = _KEY_CACHE.get(cache_id)
+        if cached and not fresh and not _key_expires_soon(cached[1]):
+            return cached[0]
+    key, expires_at = litellm_login(cache_id[0], cfg["login_user"], cfg["login_password"])
+    with _KEY_LOCK:
+        _KEY_CACHE[cache_id] = (key, expires_at)
+    log.info("relay: logged in to LiteLLM for a fresh query key")
+    return key
+
+
+def _fetch_litellm_team(name: str, root: str, key: str, cfg: dict) -> RelayReading:
     r = requests.get(f"{root}/team/info", params={"team_id": cfg["team_id"]}, headers={
-        "Authorization": f"Bearer {cfg['key']}", "User-Agent": "cc-switch/1.0", "Accept": "application/json",
+        "Authorization": f"Bearer {key}", "User-Agent": "cc-switch/1.0", "Accept": "application/json",
     }, timeout=20)
     r.raise_for_status()
     return parse_litellm_team(name, r.json(), cfg["user_id"])
 
 
+@relay_type("litellm", "base", "team_id", "user_id", ("key", ("login_user", "login_password")))
+def fetch_litellm(name: str, cfg: dict) -> RelayReading:
+    root = _litellm_root(cfg["base"])
+    if not cfg.get("login_user"):
+        return _fetch_litellm_team(name, root, cfg["key"], cfg)
+    fresh = False
+    for attempt in (1, 2):
+        key = _litellm_key(cfg, fresh=fresh)
+        try:
+            return _fetch_litellm_team(name, root, key, cfg)
+        except requests.HTTPError as e:
+            # A cached key can be revoked before its JWT expiry: log in once more and retry.
+            if attempt == 1 and e.response is not None and e.response.status_code == 401:
+                log.info("relay %s: LiteLLM key rejected (401), logging in again", name)
+                fresh = True
+                continue
+            raise
+    raise AssertionError("unreachable")
+
+
 # ---- configuration
 
-ENV_GROUPS = [   # (type, env prefix, default display name, {field: env var})
-    ("nexus", "NEXUS", "Nexus", {"base": "NEXUS_BASE", "key": "NEXUS_KEY"}),
-    ("litellm", "COMPANY", "Company", {"base": "COMPANY_BASE", "key": "COMPANY_KEY",
-                                       "team_id": "COMPANY_TEAM_ID", "user_id": "COMPANY_USER_ID"}),
+ENV_GROUPS = [   # (type, env prefix, default display name, {field: env var}, required fields)
+    ("nexus", "NEXUS", "Nexus", {"base": "NEXUS_BASE", "key": "NEXUS_KEY"},
+     ("base", "key")),
+    ("litellm", "COMPANY", "Company", {
+        "base": "COMPANY_BASE", "key": "COMPANY_KEY",
+        "team_id": "COMPANY_TEAM_ID", "user_id": "COMPANY_USER_ID",
+        "login_base": "COMPANY_LOGIN_BASE", "login_user": "COMPANY_LOGIN_USER",
+        "login_password": "COMPANY_LOGIN_PASSWORD",
+    }, ("base", "team_id", "user_id", ("key", ("login_user", "login_password")))),
 ]
 
 
@@ -141,9 +251,9 @@ def load_configs() -> list[dict]:
                 kind = (item.get("type") or "nexus").lower()
                 if kind not in RELAY_TYPES:
                     raise ValueError(f"item {i}: unknown type {kind!r} (have: {', '.join(RELAY_TYPES)})")
-                missing = [f for f in RELAY_TYPES[kind][0] if not item.get(f)]
+                missing = missing_required(RELAY_TYPES[kind][0], item)
                 if missing:
-                    raise ValueError(f"item {i} ({kind}): missing {', '.join(missing)}")
+                    raise ValueError(f"item {i} ({kind}): missing {describe_missing(missing)}")
                 out.append({**item, "type": kind, "name": item.get("name") or kind.capitalize()})
         except (ValueError, TypeError, AttributeError) as e:
             log.warning("RELAYS is set but invalid (%s). Quote the JSON in single quotes in .env", e)
@@ -152,13 +262,14 @@ def load_configs() -> list[dict]:
             log.warning("RELAYS is an empty list; no relay will be shown")
         return out
     out = []
-    for kind, prefix, default_name, fields in ENV_GROUPS:
+    for kind, prefix, default_name, fields, required in ENV_GROUPS:
         values = {f: env(var) for f, var in fields.items()}
-        if all(values.values()):
+        missing = missing_required(required, values)
+        if not missing:
             out.append({"type": kind, "name": env(f"{prefix}_NAME", default_name), **values})
-        elif any(values.values()):
-            missing = [var for f, var in fields.items() if not values[f]]
-            log.warning("%s relay half-configured: %s not set", default_name, ", ".join(missing))
+        elif any(values.get(f) for f in ("base", "key", "team_id", "user_id", "login_user", "login_password")):
+            log.warning("%s relay half-configured: %s not set", default_name,
+                        describe_missing(missing, lambda f: fields[f]))
     return out
 
 

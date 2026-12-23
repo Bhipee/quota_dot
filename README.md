@@ -74,7 +74,7 @@ launchctl kickstart -k gui/$(id -u)/tech.mindreset.quota-dot
 | 推送间隔 | `PAGE_<页面名>_INTERVAL`，单位秒 |
 | overview 显示几周 | `PAGE_OVERVIEW_WEEKS`，4 到 13 |
 | 格子按什么统计 | `PAGE_<页面名>_METRIC=tokens`（含缓存）、`fresh`（只算输入加输出）或 `cost`（花费） |
-| 中转站 | `NEXUS_*`、`COMPANY_*`，或者用 `RELAYS` 写一个 JSON 列表 |
+| 中转站 | `NEXUS_*`、`COMPANY_*`（LiteLLM 可填固定 `COMPANY_KEY`，或填 `COMPANY_LOGIN_USER`/`COMPANY_LOGIN_PASSWORD` 自动登录取 key），或者用 `RELAYS` 写一个 JSON 列表 |
 
 要加新功能，就往插件目录放一个文件，别的地方都不用改：
 
